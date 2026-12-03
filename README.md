@@ -126,6 +126,20 @@ The default is blank.
 Enable asynchronous I/O (connect and write) for sending events to Fluentd.
 The default is false.
 
+In async mode, `fluent.New` does not connect to Fluentd. To fail fast when
+Fluentd is unreachable (as `fluent.New` does in sync mode), call `Connect` right
+after `New`:
+
+```go
+logger, err := fluent.New(fluent.Config{Async: true})
+if err != nil {
+	log.Fatal(err)
+}
+if err := logger.Connect(); err != nil {
+	log.Fatalf("Failed to connect fluentd: %s", err)
+}
+```
+
 ### ForceStopAsyncSend
 
 When Async is enabled, immediately discard the event queue on close() and return (instead of trying MaxRetry times for each event in the queue before returning)
