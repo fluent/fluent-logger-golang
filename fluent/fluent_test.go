@@ -815,6 +815,96 @@ func TestSyncWriteAfterCloseFails(t *testing.T) {
 	conn.waitForNextWrite(true, "")
 }
 
+func TestConnectAsync(t *testing.T) {
+	t.Run("succeeds and reuses the connection for writes", func(t *testing.T) {
+		t.Parallel()
+
+		d := newTestDialer()
+		f, err := newWithDialer(Config{Async: true, MarshalAsJSON: true}, d)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		defer f.Close()
+
+		errCh := make(chan error, 1)
+		go func() { errCh <- f.Connect() }()
+		conn := d.waitForNextDialing(true, false)
+		assertEqual(t, <-errCh, nil)
+
+		// The connection is reused by the next write.
+		_ = f.EncodeAndPostData("tag_name", time.Unix(1482493046, 0), map[string]string{"foo": "bar"})
+		assertReceived(t,
+			conn.waitForNextWrite(true, ""),
+			`["tag_name",1482493046,{"foo":"bar"},{}]`)
+
+		// Connect does not dial again when already connected.
+		errCh = make(chan error, 1)
+		go func() { errCh <- f.Connect() }()
+		select {
+		case err := <-errCh:
+			assertEqual(t, err, nil)
+		case d.dialCh <- nil:
+			t.Error("Connect dialed again")
+		}
+	})
+
+	t.Run("fails when dialing fails", func(t *testing.T) {
+		t.Parallel()
+
+		d := newTestDialer()
+		f, err := newWithDialer(Config{Async: true}, d)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		defer f.Close()
+
+		errCh := make(chan error, 1)
+		go func() { errCh <- f.Connect() }()
+		d.waitForNextDialing(false, false)
+		if err := <-errCh; err == nil {
+			t.Error("expected an error")
+		}
+	})
+
+	t.Run("fails after Close", func(t *testing.T) {
+		t.Parallel()
+
+		d := newTestDialer()
+		f, err := newWithDialer(Config{Async: true}, d)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		f.Close()
+
+		assertEqual(t, f.Connect(), fmt.Errorf("fluent#Connect: Logger already closed"))
+	})
+}
+
+func TestConnectSync(t *testing.T) {
+	d := newTestDialer()
+	fCh := make(chan *Fluent, 1)
+	go func() {
+		f, err := newWithDialer(Config{Async: false}, d)
+		if err != nil {
+			t.Errorf("Unexpected error: %v", err)
+		}
+		fCh <- f
+	}()
+	d.waitForNextDialing(true, false)
+	f := <-fCh
+	defer f.Close()
+
+	// New already connected in sync mode, so Connect does not dial again.
+	errCh := make(chan error, 1)
+	go func() { errCh <- f.Connect() }()
+	select {
+	case err := <-errCh:
+		assertEqual(t, err, nil)
+	case d.dialCh <- nil:
+		t.Error("Connect dialed again")
+	}
+}
+
 func TestPendingChannelThreadSafety(t *testing.T) {
 	f, err := New(Config{
 		Async:              true,

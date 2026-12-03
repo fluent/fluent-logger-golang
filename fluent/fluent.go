@@ -413,6 +413,26 @@ func (f *Fluent) Close() (err error) {
 	return
 }
 
+// Connect connects to Fluentd if not connected yet. In async mode, New does not
+// connect, so this can be used to connect at startup and fail fast.
+func (f *Fluent) Connect() error {
+	f.muconn.Lock()
+	defer f.muconn.Unlock()
+
+	if atomic.LoadInt32(&f.closed) == 1 {
+		return fmt.Errorf("fluent#Connect: Logger already closed")
+	}
+
+	if f.conn != nil {
+		return nil
+	}
+
+	if err := f.connect(context.Background()); err != nil {
+		return fmt.Errorf("fluent#Connect: %w", err)
+	}
+	return nil
+}
+
 // appendBuffer appends data to buffer with lock.
 func (f *Fluent) appendBuffer(msg *msgToSend) error {
 	if atomic.LoadInt32(&f.closed) == 1 {
