@@ -3,16 +3,19 @@ package fluent
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/ioutil"
 	"net"
+	"net/http/httptest"
 	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -776,6 +779,165 @@ func TestCloseWhileWaitingForAckResponse(t *testing.T) {
 	timeout(t, 30*time.Second, func() {
 		f.Close()
 	}, "failed to close the logger")
+}
+
+// notifyDialer dials real connections and wraps them in a notifyConn.
+type notifyDialer struct {
+	net.Dialer
+	conn *notifyConn
+}
+
+func (d *notifyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	d.conn.Conn = conn
+	return d.conn, nil
+}
+
+// notifyConn is a real connection that signals when the logger starts to read or write,
+// and counts how many times it's closed.
+type notifyConn struct {
+	net.Conn
+	reading chan struct{}
+	writing chan struct{}
+	closed  int32
+}
+
+func (c *notifyConn) Read(b []byte) (int, error) {
+	c.reading <- struct{}{}
+	return c.Conn.Read(b)
+}
+
+func (c *notifyConn) Write(b []byte) (int, error) {
+	c.writing <- struct{}{}
+	return c.Conn.Write(b)
+}
+
+func (c *notifyConn) Close() error {
+	atomic.AddInt32(&c.closed, 1)
+	return c.Conn.Close()
+}
+
+// The connections used by the other tests never block, so this one uses a real server
+// that accepts connections but neither reads from them nor sends any ack.
+func TestCloseWhileConnectionIsBlocked(t *testing.T) {
+	testcases := map[string]struct {
+		message    string
+		requestAck bool
+		isBlocked  func(*notifyConn) <-chan struct{}
+	}{
+		"waiting for an ack": {
+			message:    "bar",
+			requestAck: true,
+			isBlocked:  func(c *notifyConn) <-chan struct{} { return c.reading },
+		},
+		"writing": {
+			// This has to be larger than what the socket buffers can hold.
+			message:    strings.Repeat("x", 32*1024*1024),
+			requestAck: true,
+			isBlocked:  func(c *notifyConn) <-chan struct{} { return c.writing },
+		},
+		"writing without RequestAck": {
+			message:   strings.Repeat("x", 32*1024*1024),
+			isBlocked: func(c *notifyConn) <-chan struct{} { return c.writing },
+		},
+	}
+
+	for tcname := range testcases {
+		t.Run(tcname, func(t *testing.T) {
+			tc := testcases[tcname]
+			t.Parallel()
+
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer l.Close()
+
+			conn := &notifyConn{
+				reading: make(chan struct{}, 1),
+				writing: make(chan struct{}, 1),
+			}
+			var results []error
+			f, err := newWithDialer(Config{
+				FluentPort:          l.Addr().(*net.TCPAddr).Port,
+				Async:               true,
+				RequestAck:          tc.requestAck,
+				ForceStopAsyncSend:  true,
+				AsyncResultCallback: func(_ []byte, err error) { results = append(results, err) },
+			}, &notifyDialer{conn: conn})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			_ = f.EncodeAndPostData("tag_name", time.Unix(1482493046, 0), map[string]string{"foo": tc.message})
+			timeout(t, 10*time.Second, func() { <-tc.isBlocked(conn) }, "the logger didn't use the connection")
+
+			timeout(t, 5*time.Second, func() { f.Close() }, "failed to close the logger")
+
+			assertEqual(t, atomic.LoadInt32(&conn.closed), int32(1))
+			if len(results) != 1 {
+				t.Fatalf("got: '%+v', expected a single result", results)
+			}
+			// Without RequestAck, the write succeeds if the OS buffers the whole message.
+			if tc.requestAck && !errors.Is(results[0], errIsClosing) {
+				t.Errorf("got: '%+v', expected: '%+v'", results[0], errIsClosing)
+			}
+		})
+	}
+}
+
+func TestCloseWhileWaitingForAckResponseOverTLS(t *testing.T) {
+	t.Parallel()
+
+	// httptest is only used for its self-signed certificate.
+	srv := httptest.NewTLSServer(nil)
+	defer srv.Close()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	defer l.Close()
+
+	// The server hangs after the first message: it doesn't send the ack, and it doesn't
+	// complete the handshake of any other connection.
+	received := make(chan error, 1)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		conn, err := l.Accept()
+		if err == nil {
+			defer conn.Close()
+			_, err = tls.Server(conn, srv.TLS).Read(make([]byte, 1024))
+		}
+		received <- err
+		<-done
+	}()
+
+	f, err := New(Config{
+		FluentNetwork:         "tls",
+		FluentPort:            l.Addr().(*net.TCPAddr).Port,
+		TlsInsecureSkipVerify: true,
+		Timeout:               30 * time.Second,
+		Async:                 true,
+		RequestAck:            true,
+		ForceStopAsyncSend:    true,
+	})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	_ = f.EncodeAndPostData("tag_name", time.Unix(1482493046, 0), map[string]string{"foo": "bar"})
+	if err := <-received; err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	// Let the logger start waiting for the ack.
+	time.Sleep(50 * time.Millisecond)
+
+	timeout(t, 5*time.Second, func() { f.Close() }, "failed to close the logger")
 }
 
 func TestSyncWriteAfterCloseFails(t *testing.T) {
