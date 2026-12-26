@@ -467,15 +467,13 @@ func (f *Fluent) connect(ctx context.Context) (err error) {
 			f.Config.FluentHost+":"+strconv.Itoa(f.Config.FluentPort))
 	case "tls":
 		tlsConfig := &tls.Config{InsecureSkipVerify: f.Config.TlsInsecureSkipVerify}
-		var tlsConn *tls.Conn
-		tlsConn, err = tls.DialWithDialer(
-			&net.Dialer{Timeout: f.Config.Timeout},
-			"tcp",
-			f.Config.FluentHost+":"+strconv.Itoa(f.Config.FluentPort), tlsConfig,
-		)
-		if err == nil {
-			conn = tlsConn
+		tlsDialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: f.Config.Timeout},
+			Config:    tlsConfig,
 		}
+		conn, err = tlsDialer.DialContext(ctx,
+			"tcp",
+			f.Config.FluentHost+":"+strconv.Itoa(f.Config.FluentPort))
 	case "unix":
 		conn, err = f.dialer.DialContext(ctx,
 			f.Config.FluentNetwork,
@@ -606,6 +604,26 @@ func (f *Fluent) writeWithRetry(ctx context.Context, msg *msgToSend) error {
 	return fmt.Errorf("fluent#write: failed to write after %d attempts", f.Config.MaxRetry)
 }
 
+// closeOnCancel closes the current connection as soon as ctx is cancelled, to unblock
+// a pending Read or Write. Close() can't do that by itself since muconn is held during
+// these calls. Callers should take care of locking muconn first, and have to call the
+// returned function before unlocking it.
+func (f *Fluent) closeOnCancel(ctx context.Context) func() {
+	conn := f.conn
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(closed)
+		conn.Close()
+	})
+
+	return func() {
+		if !stop() {
+			<-closed
+			f.conn = nil
+		}
+	}
+}
+
 func (f *Fluent) syncWriteMessage(ctx context.Context, msg *msgToSend) error {
 	f.muconn.Lock()
 	defer f.muconn.Unlock()
@@ -618,6 +636,8 @@ func (f *Fluent) syncWriteMessage(ctx context.Context, msg *msgToSend) error {
 	if f.conn == nil {
 		return fmt.Errorf("fluent#write: connection has been closed before writing to it")
 	}
+
+	defer f.closeOnCancel(ctx)()
 
 	t := f.Config.WriteTimeout
 	var err error
@@ -649,6 +669,8 @@ func (f *Fluent) syncReadAck(ctx context.Context) (*AckResp, error) {
 	if err := ctx.Err(); err != nil {
 		return resp, errIsClosing
 	}
+
+	defer f.closeOnCancel(ctx)()
 
 	t := f.Config.ReadTimeout
 	if time.Duration(0) < t {
